@@ -270,7 +270,7 @@ function resolveGoal(event: OmpGoalUpdatedEvent): OmpGoal | null {
   return event.goal ?? event.state?.goal ?? null;
 }
 
-function formatGoalText(event: OmpGoalUpdatedEvent, goal: OmpGoal | null): string {
+export function formatGoalText(event: OmpGoalUpdatedEvent, goal: OmpGoal | null): string {
   if (!goal) {
     return "OMP goal cleared.";
   }

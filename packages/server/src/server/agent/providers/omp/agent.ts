@@ -18,6 +18,7 @@ import {
   type AgentMode,
   type AgentPermissionRequest,
   type AgentPermissionResponse,
+  type AgentBtwRecord,
   type AgentProviderNotice,
   type AgentPersistenceHandle,
   type AgentPromptInput,
@@ -93,6 +94,7 @@ import type {
   OmpSessionState,
   OmpThinkingLevel,
 } from "./rpc-types.js";
+import { OmpBtwRecordEventSchema } from "./rpc-types.js";
 import {
   parseToolArgs,
   parseToolResult,
@@ -105,7 +107,7 @@ import {
 import { mapOmpAvailableCommandsUpdate, mapOmpRuntimeSlashCommands } from "./commands.js";
 import { readOmpHistoryTodoState, streamOmpHistory } from "./history.js";
 import { mapOmpTodoReminderEvent, mapOmpTodoState, mapOmpTodoToolResult } from "./todo-mapper.js";
-import { mapOmpRuntimeEventToTimelineItem } from "./event-mapper.js";
+import { formatGoalText, mapOmpRuntimeEventToTimelineItem } from "./event-mapper.js";
 import { mapOmpAdvisorMessageToToolCall } from "./advisor-message.js";
 import { handleOmpHostToolRuntimeEvent, OmpHostToolRouter } from "./host-tools.js";
 import { OmpSubagentIndex } from "./subagent-index.js";
@@ -193,6 +195,38 @@ function promptResultError(result: {
 }): string | null {
   if (result.status !== "error") return null;
   return result.error?.message || "OMP rejected the prompt";
+}
+
+function btwRecordCreatedRank(record: AgentBtwRecord): number {
+  const createdAt = record.createdAt;
+  if (typeof createdAt === "number") return createdAt;
+  if (typeof createdAt === "string") {
+    const numeric = Number(createdAt);
+    if (Number.isFinite(numeric) && createdAt.trim() !== "") return numeric;
+    const parsed = Date.parse(createdAt);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+/** One-line summary of a zod issues array, or null when `error` is not one. */
+function ompZodIssueSummary(error: unknown): string | null {
+  if (typeof error !== "object" || error === null || !("issues" in error)) {
+    return null;
+  }
+  const issues: unknown = error.issues;
+  if (!Array.isArray(issues) || issues.length === 0) {
+    return null;
+  }
+  const first: unknown = issues[0];
+  if (typeof first !== "object" || first === null || !("message" in first)) {
+    return null;
+  }
+  const at =
+    "path" in first && Array.isArray(first.path) && first.path.length > 0
+      ? first.path.map(String).join(".")
+      : "response";
+  return `unexpected OMP response at ${at}: ${String(first.message)} (${issues.length} issue(s))`;
 }
 
 interface StartTurnResult {
@@ -1334,6 +1368,48 @@ export class OmpAgentSession implements AgentSession {
         },
       };
     }
+    if (commandName === "goal") {
+      return {
+        run: async ({ emit }) => {
+          await this.executeGoalCommand(parsed.args, emit);
+        },
+      };
+    }
+    if (commandName === "btw") {
+      return {
+        run: async ({ emit }) => {
+          await this.executeBtwCommand(parsed.args, emit);
+        },
+      };
+    }
+    if (commandName === "queue") {
+      return {
+        run: async ({ emit }) => {
+          await this.executeQueueCommand(parsed.args, emit);
+        },
+      };
+    }
+    if (commandName === "autoretry") {
+      return {
+        run: async ({ emit }) => {
+          await this.executeAutoRetryCommand(parsed.args, emit);
+        },
+      };
+    }
+    if (commandName === "fork") {
+      return {
+        run: async ({ emit }) => {
+          await this.executeForkCommand(parsed.args, emit);
+        },
+      };
+    }
+    if (commandName === "export-html") {
+      return {
+        run: async ({ emit }) => {
+          await this.executeExportHtmlCommand(parsed.args, emit);
+        },
+      };
+    }
     return null;
   }
 
@@ -1482,6 +1558,233 @@ export class OmpAgentSession implements AgentSession {
     const rawArgs =
       firstWhitespaceIdx === -1 ? "" : withoutPrefix.slice(firstWhitespaceIdx + 1).trim();
     return rawArgs.length > 0 ? { commandName, args: rawArgs } : { commandName };
+  }
+
+  private readonly btwRecords = new Map<string, AgentBtwRecord>();
+
+  private emitOmpAssistantMessage(text: string, emit: (event: AgentStreamEvent) => void): void {
+    emit({
+      type: "timeline",
+      provider: this.provider,
+      item: { type: "assistant_message", text },
+    });
+  }
+
+  private ompErrorMessage(error: unknown): string {
+    // Zod errors (schema mismatches on OMP responses) dump every issue; render one line.
+    const zodSummary = ompZodIssueSummary(error);
+    if (zodSummary) {
+      return zodSummary;
+    }
+    return error instanceof Error ? error.message : String(error);
+  }
+
+  private async executeGoalCommand(
+    args: string | undefined,
+    emit: (event: AgentStreamEvent) => void,
+  ): Promise<void> {
+    const text = args?.trim() ?? "";
+    let op: "get" | "create" | "resume" | "pause" | "drop";
+    if (text === "" || text === "status") {
+      op = "get";
+    } else if (text === "pause" || text === "resume") {
+      op = text;
+    } else if (text === "clear" || text === "drop") {
+      op = "drop";
+    } else {
+      op = "create";
+    }
+    try {
+      const result = await this.runtimeSession.goal(op, op === "create" ? text : undefined);
+      const goal = result.goal ?? null;
+      let detail: string;
+      if (goal) {
+        detail = formatGoalText(
+          { type: "goal_updated", goal: result.goal, state: result.state },
+          goal,
+        );
+      } else if (op === "drop") {
+        detail = "Goal cleared.";
+      } else {
+        detail = "No goal is set.";
+      }
+      this.emitOmpAssistantMessage(detail, emit);
+    } catch (error) {
+      this.emitOmpAssistantMessage(
+        `[Error] Failed to update goal: ${this.ompErrorMessage(error)}`,
+        emit,
+      );
+    }
+  }
+
+  private async executeBtwCommand(
+    args: string | undefined,
+    emit: (event: AgentStreamEvent) => void,
+  ): Promise<void> {
+    const question = args?.trim();
+    if (!question) {
+      this.emitOmpAssistantMessage("[Error] Usage: /btw <question>", emit);
+      return;
+    }
+    try {
+      const result = await this.runtimeSession.btw(question);
+      // Final answers (complete/failed) are rendered by the btw_record event
+      // handler; only acknowledge pending work here.
+      if (!result.record || result.record.status === "running") {
+        this.emitOmpAssistantMessage(
+          "btw accepted; the answer will appear in the Side-questions panel.",
+          emit,
+        );
+      }
+    } catch (error) {
+      this.emitOmpAssistantMessage(`[Error] btw failed: ${this.ompErrorMessage(error)}`, emit);
+    }
+  }
+
+  private async executeQueueCommand(
+    args: string | undefined,
+    emit: (event: AgentStreamEvent) => void,
+  ): Promise<void> {
+    const text = args?.trim() ?? "";
+    try {
+      if (text === "clear") {
+        const restored = await this.runtimeSession.abortAndRestoreQueue();
+        const restoredMessages = [...(restored.steering ?? []), ...(restored.followUp ?? [])].map(
+          (entry) => entry.text,
+        );
+        const lines = ["Queue cleared; the active run was aborted."];
+        if (restoredMessages.length > 0) {
+          lines.push(
+            "Restored queued messages:",
+            ...restoredMessages.map((message) => `- ${message}`),
+          );
+        }
+        if (restored.imagesDropped) {
+          lines.push(`${restored.imagesDropped} queued image(s) were dropped.`);
+        }
+        if (restored.truncated) {
+          lines.push("Some queued messages were truncated.");
+        }
+        this.emitOmpAssistantMessage(lines.join("\n"), emit);
+        return;
+      }
+      if (text.startsWith("remove ")) {
+        const message = text.slice("remove ".length).trim();
+        if (!message) {
+          this.emitOmpAssistantMessage("[Error] Usage: /queue remove <text>", emit);
+          return;
+        }
+        let result;
+        try {
+          result = await this.runtimeSession.removeQueuedMessage(message, "steering");
+        } catch {
+          result = await this.runtimeSession.removeQueuedMessage(message, "followUp");
+        }
+        this.emitOmpAssistantMessage(
+          result.removed ? `Removed from queue: ${message}` : `Not found in the queue: ${message}`,
+          emit,
+        );
+        return;
+      }
+      if (text.startsWith("promote ")) {
+        const message = text.slice("promote ".length).trim();
+        if (!message) {
+          this.emitOmpAssistantMessage("[Error] Usage: /queue promote <text>", emit);
+          return;
+        }
+        const result = await this.runtimeSession.promoteQueuedMessage(message);
+        this.emitOmpAssistantMessage(
+          result.promoted
+            ? `Promoted to run next: ${message}`
+            : `Not found in the queue: ${message}`,
+          emit,
+        );
+        return;
+      }
+      this.emitOmpAssistantMessage(
+        "[Error] Usage: /queue remove <text>|promote <text>|clear",
+        emit,
+      );
+    } catch (error) {
+      this.emitOmpAssistantMessage(
+        `[Error] Failed to update queue: ${this.ompErrorMessage(error)}`,
+        emit,
+      );
+    }
+  }
+
+  private async executeAutoRetryCommand(
+    args: string | undefined,
+    emit: (event: AgentStreamEvent) => void,
+  ): Promise<void> {
+    const mode = args?.trim().toLowerCase();
+    try {
+      if (mode === "on" || mode === "off") {
+        await this.runtimeSession.setAutoRetry(mode === "on");
+        this.emitOmpAssistantMessage(`Auto-retry ${mode === "on" ? "enabled" : "disabled"}.`, emit);
+        return;
+      }
+      if (mode === "abort") {
+        await this.runtimeSession.abortRetry();
+        this.emitOmpAssistantMessage("Retry aborted.", emit);
+        return;
+      }
+      this.emitOmpAssistantMessage("[Error] Usage: /autoretry [on|off|abort]", emit);
+    } catch (error) {
+      this.emitOmpAssistantMessage(
+        `[Error] Failed to update auto-retry: ${this.ompErrorMessage(error)}`,
+        emit,
+      );
+    }
+  }
+
+  private async executeForkCommand(
+    args: string | undefined,
+    emit: (event: AgentStreamEvent) => void,
+  ): Promise<void> {
+    const entryId = args?.trim() || undefined;
+    try {
+      await this.runtimeSession.forkFrom(entryId);
+      this.emitOmpAssistantMessage(
+        entryId ? `Forked session from ${entryId}.` : "Forked the session at the latest message.",
+        emit,
+      );
+    } catch (error) {
+      this.emitOmpAssistantMessage(`[Error] Failed to fork: ${this.ompErrorMessage(error)}`, emit);
+    }
+  }
+
+  private async executeExportHtmlCommand(
+    args: string | undefined,
+    emit: (event: AgentStreamEvent) => void,
+  ): Promise<void> {
+    const outputPath = args?.trim() || undefined;
+    try {
+      const result = await this.runtimeSession.exportHtml(outputPath);
+      this.emitOmpAssistantMessage(
+        result.path ? `Exported session HTML to ${result.path}.` : "Exported session HTML.",
+        emit,
+      );
+    } catch (error) {
+      this.emitOmpAssistantMessage(
+        `[Error] Failed to export: ${this.ompErrorMessage(error)}`,
+        emit,
+      );
+    }
+  }
+
+  async askBtw(question: string): Promise<void> {
+    await this.runtimeSession.btw(question);
+  }
+
+  async listBtwHistory(): Promise<AgentBtwRecord[]> {
+    const history = await this.runtimeSession.getBtwHistory();
+    for (const record of history.records ?? []) {
+      this.btwRecords.set(record.id, record);
+    }
+    return [...this.btwRecords.values()].sort(
+      (a, b) => btwRecordCreatedRank(a) - btwRecordCreatedRank(b),
+    );
   }
 
   private async executeCompactCommand(
@@ -1727,18 +2030,7 @@ export class OmpAgentSession implements AgentSession {
     if (this.handleThinkingLevelChanged(event)) {
       return true;
     }
-    if (event.type === "model_changed") {
-      void this.refreshState()
-        .then(() =>
-          this.emit({
-            type: "model_changed",
-            provider: this.provider,
-            runtimeInfo: this.runtimeInfoFromState(),
-          }),
-        )
-        .catch((error: unknown) =>
-          this.logger.debug({ err: error }, "OMP state unavailable after model change"),
-        );
+    if (this.handleModelChangedEvent(event)) {
       return true;
     }
     if (handleOmpHostToolRuntimeEvent(event, this.hostTools, this.runtimeSession, this.logger)) {
@@ -1775,22 +2067,13 @@ export class OmpAgentSession implements AgentSession {
       }
       return true;
     }
-    if (event.type === "todo_reminder") {
-      const item = mapOmpTodoReminderEvent(event);
-      if (item) {
-        this.emitTodoItem(item);
-      } else {
-        this.logger.debug({ event }, "Dropped malformed OMP todo reminder event");
-      }
+    if (this.handleTodoReminderEvent(event)) {
       return true;
     }
-    if (event.type === "available_commands_update") {
-      const commands = mapOmpAvailableCommandsUpdate(event);
-      if (commands) {
-        this.commandCache = commands;
-      } else {
-        this.logger.debug({ event }, "Dropped malformed OMP command update event");
-      }
+    if (this.handleAvailableCommandsEvent(event)) {
+      return true;
+    }
+    if (this.handleBtwRuntimeEvent(event)) {
       return true;
     }
     const mappedEvent = mapOmpRuntimeEventToTimelineItem(event);
@@ -1810,6 +2093,69 @@ export class OmpAgentSession implements AgentSession {
       );
     }
     return true;
+  }
+
+  private handleTodoReminderEvent(event: OmpRuntimeEvent): boolean {
+    if (event.type !== "todo_reminder") {
+      return false;
+    }
+    const item = mapOmpTodoReminderEvent(event);
+    if (item) {
+      this.emitTodoItem(item);
+    } else {
+      this.logger.debug({ event }, "Dropped malformed OMP todo reminder event");
+    }
+    return true;
+  }
+
+  private handleAvailableCommandsEvent(event: OmpRuntimeEvent): boolean {
+    if (event.type !== "available_commands_update") {
+      return false;
+    }
+    const commands = mapOmpAvailableCommandsUpdate(event);
+    if (commands) {
+      this.commandCache = commands;
+    } else {
+      this.logger.debug({ event }, "Dropped malformed OMP command update event");
+    }
+    return true;
+  }
+
+  private handleModelChangedEvent(event: OmpRuntimeEvent): boolean {
+    if (event.type !== "model_changed") {
+      return false;
+    }
+    void this.refreshState()
+      .then(() =>
+        this.emit({
+          type: "model_changed",
+          provider: this.provider,
+          runtimeInfo: this.runtimeInfoFromState(),
+        }),
+      )
+      .catch((error: unknown) =>
+        this.logger.debug({ err: error }, "OMP state unavailable after model change"),
+      );
+    return true;
+  }
+
+  private handleBtwRuntimeEvent(event: OmpRuntimeEvent): boolean {
+    if (event.type === "btw_record") {
+      const parsed = OmpBtwRecordEventSchema.safeParse(event);
+      if (!parsed.success) {
+        this.logger.debug({ event }, "Dropped malformed OMP btw record event");
+        return true;
+      }
+      const record: AgentBtwRecord = parsed.data.record;
+      this.btwRecords.set(record.id, record);
+      this.emit({ type: "btw_record", provider: this.provider, record });
+      return true;
+    }
+    if (event.type === "btw_delta") {
+      // omp btw_record events carry the full record; deltas are redundant here.
+      return true;
+    }
+    return false;
   }
 
   private emitActiveToolCall(toolCallId: string): boolean {

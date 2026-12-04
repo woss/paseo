@@ -165,6 +165,41 @@ const SourceSchema = z.object({
     ).toBe(true);
   });
 
+  it("accepts list_commands_response commands with one-level subcommands", () => {
+    // Regression: the recursive z.lazy schema zod-aot-compiled subcommands into a
+    // call of the top-level message validator, so any command carrying
+    // subcommands failed list_commands_response validation.
+    const envelope = {
+      type: "session",
+      message: {
+        type: "list_commands_response",
+        payload: {
+          agentId: "agent-1",
+          requestId: "req-1",
+          error: null,
+          commands: [
+            {
+              name: "mcp",
+              description: "Manage MCP servers",
+              argumentHint: "<subcommand>",
+              subcommands: [
+                {
+                  name: "add",
+                  description: "Add a server",
+                  argumentHint: "<name>",
+                  kind: "command",
+                },
+                { name: "list", description: "List servers", argumentHint: "" },
+              ],
+            },
+            { name: "dirs", description: "List directories", argumentHint: "" },
+          ],
+        },
+      },
+    };
+    expect(validateWSOutboundMessage(envelope).success).toBe(true);
+  });
+
   it("accepts a compact provider snapshot envelope", () => {
     const envelope = {
       type: "session",
@@ -253,6 +288,36 @@ const SourceSchema = z.object({
     },
   ])("preserves workspaceId in a $name", ({ message }) => {
     const envelope = { type: "session", message };
+
+    expect(validateWSOutboundMessage(envelope)).toEqual({
+      success: true,
+      data: envelope,
+    });
+  });
+
+  it("accepts an agent_stream btw_record event", () => {
+    const envelope = {
+      type: "session",
+      message: {
+        type: "agent_stream",
+        payload: {
+          agentId: "agent-1",
+          timestamp: "2026-11-27T12:00:00.000Z",
+          event: {
+            type: "btw_record",
+            provider: "omp",
+            record: {
+              id: "btw-1",
+              question: "what changed?",
+              answer: "the composer file",
+              status: "complete",
+              createdAt: 1764600000000,
+              updatedAt: 1764600001000,
+            },
+          },
+        },
+      },
+    };
 
     expect(validateWSOutboundMessage(envelope)).toEqual({
       success: true,
