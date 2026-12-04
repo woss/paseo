@@ -6,6 +6,7 @@ import { describe, expect, test, vi } from "vitest";
 import { createTestLogger } from "../../../../../test-utils/test-logger.js";
 import type { AgentStreamEvent } from "../../../agent-sdk-types.js";
 import { ProviderSubagentStore } from "../../../provider-subagents/store.js";
+import { AgentTimeline } from "../../../timeline/index.js";
 import type { V2RuntimeAcquireOptions } from "./runtime.js";
 import { OpenCodeV2AgentClient } from "./agent.js";
 import { OpenCodeV2Session } from "./session.js";
@@ -595,6 +596,65 @@ describe("OpenCode v2 session lifecycle", () => {
     }
   });
 
+  test("creates a session with Default without sending a variant", async () => {
+    const harness = new V2Harness();
+    const client = new OpenCodeV2AgentClient({
+      logger: createTestLogger(),
+      runtime: harness.runtime,
+    });
+    const session = await client.createSession({
+      provider: "opencode",
+      cwd: "/tmp/project",
+      model: "test/model",
+      thinkingOptionId: "default",
+    });
+    try {
+      expect(harness.creates[0]?.model).toEqual({ providerID: "test", id: "model" });
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("Default clears a selected variant from the wire, runtime, and persistence", async () => {
+    const harness = new V2Harness();
+    harness.info.model = { providerID: "test", id: "model", variant: "medium" };
+    const switches: Parameters<V2Api["session"]["switchModel"]>[0][] = [];
+    harness.api.session.switchModel = async (input) => {
+      switches.push(input);
+      harness.info.model = input.model;
+    };
+    const client = new OpenCodeV2AgentClient({
+      logger: createTestLogger(),
+      runtime: harness.runtime,
+    });
+    const session = await client.createSession({
+      provider: "opencode",
+      cwd: "/tmp/project",
+      model: "test/model",
+      thinkingOptionId: "medium",
+    });
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    try {
+      await session.setThinkingOption!("default");
+      expect(switches).toEqual([
+        { sessionID: "session", model: { providerID: "test", id: "model" } },
+      ]);
+      expect((await session.getRuntimeInfo()).thinkingOptionId).toBeNull();
+      expect(session.describePersistence().metadata?.thinkingOptionId).toBeUndefined();
+      expect(events).toContainEqual({
+        type: "thinking_option_changed",
+        provider: "opencode",
+        thinkingOptionId: null,
+      });
+      await session.startTurn("use the base model");
+      await expect.poll(() => harness.prompts).toEqual(["use the base model"]);
+      expect(harness.info.model).toEqual({ providerID: "test", id: "model" });
+    } finally {
+      await session.close();
+    }
+  });
+
   test.each([
     { variants: ["medium", "custom"], selected: "medium", expected: "medium" },
     { variants: ["custom"], selected: "custom", expected: "custom" },
@@ -828,20 +888,19 @@ describe("OpenCode v2 session lifecycle", () => {
           { provider: "opencode", cwd: "/tmp/project" },
           launchEnvironment === "with" ? { env: { PASEO_AGENT_ID: "parent" } } : undefined,
         );
-        const store = new ProviderSubagentStore();
+        const store = new ProviderSubagentStore(new AgentTimeline());
         session.subscribe((event) => {
-          if (event.type === "provider_subagent") store.apply("parent", "opencode", event.event);
+          if (event.type === "provider_subagent")
+            void store.apply("parent", "opencode", event.event);
         });
         try {
           for (const info of [child, sibling, grandchild]) sessions.set(info.id, info);
           harness.push({ id: child.id, created: 2, type: "session.created", data: child });
-          const ids = () =>
-            store
-              .list("parent")
-              .map(({ id }) => id)
-              .sort();
+          const ids = async () => (await store.list("parent")).map(({ id }) => id).sort();
           await expect.poll(ids).toEqual([child.id, grandchild.id, sibling.id]);
-          expect(store.list("parent").find(({ id }) => id === child.id)?.status).toBe("running");
+          expect((await store.list("parent")).find(({ id }) => id === child.id)?.status).toBe(
+            "running",
+          );
 
           sessions.delete(child.id);
           harness.environments.length = 0;
@@ -2130,7 +2189,7 @@ describe("OpenCode v2 session lifecycle", () => {
   });
 });
 
-test("OpenCode v2 runtime safety retains shells, queued reports and shared executions", async () => {
+test("OpenCode v2 runtime safety retains shells, queued reports and its own executions", async () => {
   const harness = new V2Harness();
   const client = new OpenCodeV2AgentClient({
     logger: createTestLogger(),
@@ -2168,9 +2227,7 @@ test("OpenCode v2 runtime safety retains shells, queued reports and shared execu
     ];
     expect(await session.canStopRuntime!()).toBe(false);
     harness.api.session.inbox.list = async () => [];
-    harness.api.session.active = async () => ({
-      "unrelated-autonomous-session": { type: "running" },
-    });
+    harness.api.session.active = async () => ({ [session.id!]: { type: "running" } });
     expect(await session.canStopRuntime!()).toBe(false);
     harness.api.session.active = async () => ({});
     expect(await session.canStopRuntime!()).toBe(true);
@@ -2178,6 +2235,27 @@ test("OpenCode v2 runtime safety retains shells, queued reports and shared execu
       throw new Error("No shell inventory");
     };
     await expect(session.canStopRuntime!()).rejects.toThrow("No shell inventory");
+  } finally {
+    await session.close();
+  }
+});
+
+test("OpenCode v2 runtime safety vetoes another session's execution only when the release stops the server", async () => {
+  const harness = new V2Harness();
+  const client = new OpenCodeV2AgentClient({
+    logger: createTestLogger(),
+    runtime: harness.runtime,
+  });
+  const session = await client.createSession({ provider: "opencode", cwd: "/tmp/project" });
+  try {
+    harness.api.session.active = async () => ({
+      "unrelated-autonomous-session": { type: "running" },
+    });
+    // The shared server keeps running after this lease goes, so the other execution is safe.
+    expect(await session.canStopRuntime!()).toBe(true);
+    // Releasing the last lease of a dedicated server stops it, with the other execution inside.
+    harness.releaseStopsServer = true;
+    expect(await session.canStopRuntime!()).toBe(false);
   } finally {
     await session.close();
   }
@@ -3002,4 +3080,181 @@ test("keeps a live background shell visible and stoppable after its launch is re
   } finally {
     await session.close();
   }
+});
+
+describe("OpenCode v2 usageSession()", () => {
+  test("reports provider, model, harness env, and stable sessionKey across model switches, reconnects, and resume", async () => {
+    const harness = new V2Harness();
+    harness.info.model = { providerID: "opencode-go", id: "deepseek-v4.1-flash" };
+    harness.api.model.list = async () => ({
+      location: harness.info.location,
+      data: [
+        {
+          id: "MiniMax-M2.7",
+          providerID: "minimax-coding-plan",
+          name: "MiniMax M2.7",
+          enabled: true,
+          limit: { context: 200_000, output: 16_000 },
+          capabilities: { input: ["text"], tools: true },
+          variants: [],
+        } as unknown as ModelInfo,
+        {
+          id: "gpt-5.4",
+          providerID: "openai",
+          name: "GPT-5.4",
+          enabled: true,
+          limit: { context: 200_000, output: 16_000 },
+          capabilities: { input: ["text"], tools: true },
+          variants: [],
+        } as unknown as ModelInfo,
+      ],
+    });
+    harness.api.model.default = async () => ({
+      location: harness.info.location,
+      data: { providerID: "openai", id: "gpt-5.4" },
+    });
+    harness.api.session.switchModel = async () => ({ ...harness.info });
+
+    const client = new OpenCodeV2AgentClient({
+      logger: createTestLogger(),
+      settings: { env: { XDG_DATA_HOME: "/tmp/opencode-settings-data", MINIMAX_API_KEY: "k-set" } },
+      runtime: harness.runtime,
+    });
+
+    // Without a per-session launch env, usageSession() still reports provider settings env
+    // without forcing a session.environment() RPC.
+    const session = await client.createSession({
+      provider: "opencode",
+      cwd: "/tmp/project",
+    });
+    try {
+      expect(harness.environments).toEqual([]);
+      const initial = session.usageSession?.();
+      expect(initial).toMatchObject({
+        provider: "opencode",
+        model: "opencode-go/deepseek-v4.1-flash",
+        sessionKey: expect.any(String),
+      });
+      expect(initial?.env).toMatchObject({
+        XDG_DATA_HOME: "/tmp/opencode-settings-data",
+        MINIMAX_API_KEY: "k-set",
+      });
+
+      // Switching models updates model while preserving sessionKey.
+      await session.setModel!("minimax-coding-plan/MiniMax-M2.7");
+      const switched = session.usageSession?.();
+      expect(switched?.sessionKey).toBe(initial?.sessionKey);
+      expect(switched?.model).toBe("minimax-coding-plan/MiniMax-M2.7");
+
+      // Clearing explicit model resolves OpenCode's default model.
+      await session.setModel!(null);
+      const defaulted = session.usageSession?.();
+      expect(defaulted?.sessionKey).toBe(initial?.sessionKey);
+      expect(defaulted?.model).toBe("openai/gpt-5.4");
+
+      // Reconnecting keeps the same usage session descriptor.
+      harness.push({ id: "reconnect-usage", created: 2, type: "server.connected", data: {} });
+      await expect.poll(() => session.usageSession?.()).toEqual(defaulted);
+
+      const handle = session.describePersistence()!;
+      await session.close();
+      expect(session.usageSession?.()).toBeNull();
+
+      // Resuming with launch env overlays launch env over provider settings env and issues a fresh sessionKey.
+      const resumed = await client.resumeSession(handle, undefined, {
+        env: { OPENCODE_DB: "custom.db", XDG_DATA_HOME: "/tmp/opencode-launch-data" },
+      });
+      try {
+        const resumedUsage = resumed.usageSession?.();
+        expect(resumedUsage).toMatchObject({
+          provider: "opencode",
+          model: "openai/gpt-5.4",
+          sessionKey: expect.any(String),
+        });
+        expect(resumedUsage?.sessionKey).not.toBe(initial?.sessionKey);
+        expect(resumedUsage?.env).toMatchObject({
+          XDG_DATA_HOME: "/tmp/opencode-launch-data",
+          OPENCODE_DB: "custom.db",
+          MINIMAX_API_KEY: "k-set",
+        });
+      } finally {
+        await resumed.close();
+        expect(resumed.usageSession?.()).toBeNull();
+      }
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("falls back to config.model when session info omits model", async () => {
+    const harness = new V2Harness();
+    harness.info.model = undefined;
+    const client = new OpenCodeV2AgentClient({
+      logger: createTestLogger(),
+      runtime: harness.runtime,
+    });
+    const session = await client.createSession({
+      provider: "opencode",
+      cwd: "/tmp/project",
+      model: "minimax/MiniMax-M2.7",
+    });
+    try {
+      expect(session.usageSession?.()).toMatchObject({
+        provider: "opencode",
+        model: "minimax/MiniMax-M2.7",
+        sessionKey: expect.any(String),
+      });
+    } finally {
+      await session.close();
+    }
+  });
+});
+
+describe("OpenCode v2 rewind", () => {
+  async function rewindCalls(
+    rewind: (session: Awaited<ReturnType<OpenCodeV2AgentClient["createSession"]>>) => Promise<void>,
+  ) {
+    const harness = new V2Harness();
+    const calls: string[] = [];
+    const stages: unknown[] = [];
+    harness.api.session.revert.stage = async (input) => {
+      calls.push("stage");
+      stages.push(input);
+      return { data: true } as never;
+    };
+    harness.api.session.revert.commit = async () => {
+      calls.push("commit");
+      return { data: true } as never;
+    };
+    const client = new OpenCodeV2AgentClient({
+      logger: createTestLogger(),
+      runtime: harness.runtime,
+    });
+    const session = await client.createSession({ provider: "opencode", cwd: "/tmp/project" });
+    try {
+      await rewind(session);
+    } finally {
+      await session.close();
+    }
+    return { calls, stages };
+  }
+
+  test("rewind conversation stages without restoring files, then commits", async () => {
+    let supportsConversation: boolean | undefined;
+    const { calls, stages } = await rewindCalls(async (session) => {
+      supportsConversation = session.capabilities.supportsRewindConversation;
+      await session.revertConversation!({ messageId: "msg_1" });
+    });
+    expect(supportsConversation).toBe(true);
+    expect(calls).toEqual(["stage", "commit"]);
+    expect(stages).toEqual([expect.objectContaining({ messageID: "msg_1", files: false })]);
+  });
+
+  test("rewind conversation and files stages with file restore, then commits", async () => {
+    const { calls, stages } = await rewindCalls(async (session) => {
+      await session.revertBoth!({ messageId: "msg_1" });
+    });
+    expect(calls).toEqual(["stage", "commit"]);
+    expect(stages).toEqual([expect.objectContaining({ messageID: "msg_1", files: true })]);
+  });
 });
